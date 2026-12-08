@@ -2,6 +2,10 @@ package com.google.bos.udmi.service.access;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -20,10 +24,16 @@ import com.google.bos.udmi.service.support.IotDataProvider;
 import com.google.bos.udmi.service.support.MosquittoBroker;
 import com.google.bos.udmi.service.support.QueueFullException;
 import java.lang.reflect.Field;
+import java.util.AbstractMap.SimpleEntry;
+import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,7 +42,9 @@ import udmi.schema.CloudModel.Auth_type;
 import udmi.schema.CloudModel.ModelOperation;
 import udmi.schema.Credential;
 import udmi.schema.Credential.Key_format;
+import udmi.schema.Envelope;
 import udmi.schema.IotAccess;
+import udmi.schema.Level;
 
 class ZanzaraIotAccessProviderTest {
 
@@ -42,6 +54,7 @@ class ZanzaraIotAccessProviderTest {
   private static final String CLIENT_ID = "/r/test-reg/d/test-dev";
 
   private Map<String, String> store;
+  private IotDataProvider mockDatabase;
   private ZanzaraIotAccessProvider provider;
   private ConnectionBroker mockBroker;
 
@@ -49,8 +62,25 @@ class ZanzaraIotAccessProviderTest {
   void setUp() throws Exception {
     UdmiServicePod.resetForTest();
     store = new HashMap<>();
-    IotDataProvider mockDatabase = mock(IotDataProvider.class);
+    mockDatabase = mock(IotDataProvider.class);
     when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store));
+    when(mockDatabase.listRegistries()).thenAnswer(inv -> {
+      Set<String> regs = new TreeSet<>();
+      for (String key : store.keySet()) {
+        if (key.startsWith("r/")) {
+          String sub = key.substring(2);
+          int slashIdx = sub.indexOf('/');
+          int colonIdx = sub.indexOf(':');
+          int endIdx = slashIdx >= 0 && colonIdx >= 0
+              ? Math.min(slashIdx, colonIdx)
+              : Math.max(slashIdx, colonIdx);
+          if (endIdx > 0) {
+            regs.add(sub.substring(0, endIdx));
+          }
+        }
+      }
+      return regs;
+    });
     UdmiServicePod.putComponent("database", () -> mockDatabase);
 
     ReflectProcessor mockReflect = mock(ReflectProcessor.class);
@@ -383,7 +413,361 @@ class ZanzaraIotAccessProviderTest {
     clearGuidModify.operation = ModelOperation.MODIFY;
     clearGuidModify.metadata = Map.of("udmi_metadata", "{\"system\":{}}");
     provider.modelDevice(TEST_REGISTRY, TEST_DEVICE, clearGuidModify, null);
-    org.junit.jupiter.api.Assertions.assertNull(store.get("r/test-reg/d/test-dev:guid"));
+    assertNull(store.get("r/test-reg/d/test-dev:guid"));
+  }
+
+  @Test
+  void testMetadataKeyBytesDoesNotOverwriteAuthKey() {
+    String existingPublicKey = "-----BEGIN PUBLIC KEY-----\nTEST_PUB_KEY\n-----END PUBLIC KEY-----";
+    store.put("r/test-reg/d/test-dev:auth_key", existingPublicKey);
+    store.put("r/test-reg/d/test-dev:auth_type", "RS256");
+
+    CloudModel updateModel = new CloudModel();
+    updateModel.operation = ModelOperation.UPDATE;
+    updateModel.metadata = Map.of("key_bytes", "BASE64_PRIVATE_KEY_PKCS8_BYTES");
+    updateModel.credentials = List.of();
+
+    provider.modelDevice(TEST_REGISTRY, TEST_DEVICE, updateModel, null);
+
+    assertEquals(existingPublicKey, store.get("r/test-reg/d/test-dev:auth_key"));
+
+    CloudModel createModel = new CloudModel();
+    createModel.operation = ModelOperation.CREATE;
+    createModel.metadata = Map.of("key_bytes", "BASE64_PRIVATE_KEY_PKCS8_BYTES");
+    createModel.credentials = List.of();
+
+    provider.modelDevice(TEST_REGISTRY, "other-dev", createModel, null);
+
+    assertNull(store.get("r/test-reg/d/other-dev:auth_key"));
+  }
+
+  @Test
+  void testEventualConsistencyDesyncAndSync() {
+    store.put(":registries", "REG-C");
+    store.put("r/REG-B/d/dev-1:last_state", "{}");
+    store.put("r/REG-A/d/dev-2:last_state", "{}");
+    store.put("r/UDMI-REFLECT/d/REG-B:last_config", "{}");
+
+    assertEquals(Set.of("REG-C"), provider.getRegistries());
+
+    provider.syncRegistries();
+
+    assertEquals(
+        Set.of("REG-A", "REG-B", "REG-C", "UDMI-REFLECT"),
+        provider.getRegistries());
+    assertEquals(
+        "REG-A,REG-B,REG-C,UDMI-REFLECT",
+        store.get(":registries"));
+  }
+
+  @Test
+  void testModelEmptyRegistryPersistsAndPreservesCreatedAt() {
+    CloudModel createModel = new CloudModel();
+    createModel.operation = ModelOperation.CREATE;
+
+    provider.modelRegistry("EMPTY-REG", null, createModel);
+
+    assertTrue(provider.getRegistries().contains("EMPTY-REG"));
+    String initialCreatedAt = store.get("r/EMPTY-REG:created_at");
+    assertNotNull(initialCreatedAt);
+
+    store.put("r/EMPTY-REG:created_at", "2025-01-01T00:00:00Z");
+    CloudModel updateModel = new CloudModel();
+    updateModel.operation = ModelOperation.UPDATE;
+    provider.modelRegistry("EMPTY-REG", null, updateModel);
+    assertEquals("2025-01-01T00:00:00Z", store.get("r/EMPTY-REG:created_at"));
+
+    CloudModel updateNewModel = new CloudModel();
+    updateNewModel.operation = ModelOperation.UPDATE;
+    provider.modelRegistry("EMPTY-UPDATE-REG", null, updateNewModel);
+    assertTrue(provider.getRegistries().contains("EMPTY-UPDATE-REG"));
+    assertNotNull(store.get("r/EMPTY-UPDATE-REG:created_at"));
+  }
+
+  @Test
+  void testSaveStateAndUpdateConfigDoNotTrackRegistries() {
+    provider.saveState("STATE-REG", "dev-1", "{\"timestamp\":\"2026-08-28T05:15:00Z\"}");
+    assertFalse(provider.getRegistries().contains("STATE-REG"));
+
+    Envelope configEnv = new Envelope();
+    configEnv.deviceRegistryId = "CFG-REG";
+    configEnv.deviceId = "dev-2";
+    provider.updateConfig(configEnv, "{}", null);
+    assertFalse(provider.getRegistries().contains("CFG-REG"));
+  }
+
+  @Test
+  void testAddRegistryToDatabaseFailsFastOnError() {
+    when(mockDatabase.ref())
+        .thenThrow(new RuntimeException("Simulated etcd timeout"))
+        .thenAnswer(inv -> new FakeDataRef(store));
+
+    CloudModel cloudModel = new CloudModel();
+    cloudModel.operation = ModelOperation.CREATE;
+
+    assertThrows(RuntimeException.class,
+        () -> provider.modelDevice("FAIL-REG", TEST_DEVICE, cloudModel, null));
+    assertFalse(store.containsKey("r/FAIL-REG/c/active:" + TEST_DEVICE));
+  }
+
+  @Test
+  void testAddRegistryToDatabaseRetriesOnCasContention() {
+    AtomicInteger casCalls = new AtomicInteger();
+    when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+      @Override
+      public boolean updateIfMatch(String key, String expected, Map<String, String> puts,
+          Set<String> deletes) {
+        if ("registries".equals(key) && casCalls.getAndIncrement() == 0) {
+          store.put(":registries", "CONCURRENT-REG");
+          return false;
+        }
+        return super.updateIfMatch(key, expected, puts, deletes);
+      }
+    });
+
+    CloudModel cloudModel = new CloudModel();
+    cloudModel.operation = ModelOperation.CREATE;
+    provider.modelRegistry("NEW-REG", null, cloudModel);
+
+    assertEquals(2, casCalls.get());
+    assertEquals(Set.of("CONCURRENT-REG", "NEW-REG"), provider.getRegistries());
+    assertEquals("CONCURRENT-REG,NEW-REG", store.get(":registries"));
+  }
+
+  @Test
+  void testSyncRegistriesRetriesOnCasContention() {
+    store.put(":registries", "REG-A");
+    store.put("r/REG-B:created_at", "2026-08-28T00:00:00Z");
+
+    AtomicInteger casCalls = new AtomicInteger();
+    when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+      @Override
+      public boolean updateIfMatch(String key, String expected, Map<String, String> puts,
+          Set<String> deletes) {
+        if ("registries".equals(key) && casCalls.getAndIncrement() == 0) {
+          store.put(":registries", "REG-A,REG-CONCURRENT");
+          return false;
+        }
+        return super.updateIfMatch(key, expected, puts, deletes);
+      }
+    });
+
+    provider.syncRegistries();
+
+    assertEquals(2, casCalls.get());
+    assertEquals(Set.of("REG-A", "REG-B", "REG-CONCURRENT"), provider.getRegistries());
+    assertEquals("REG-A,REG-B,REG-CONCURRENT", store.get(":registries"));
+  }
+
+  @Test
+  void testSyncRegistriesFailsWhenCasRetriesExhausted() {
+    store.put("r/REG-B:created_at", "2026-08-28T00:00:00Z");
+
+    when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+      @Override
+      public boolean updateIfMatch(String key, String expected, Map<String, String> puts,
+          Set<String> deletes) {
+        if ("registries".equals(key)) {
+          return false;
+        }
+        return super.updateIfMatch(key, expected, puts, deletes);
+      }
+    });
+
+    RuntimeException ex = assertThrows(RuntimeException.class, () -> provider.syncRegistries());
+    assertTrue(ex.getCause() instanceof ConcurrentModificationException);
+  }
+
+  @Test
+  void testSyncRegistriesPropagatesListFailureAndRecovers() {
+    store.put("r/RECOVER-REG:created_at", "2026-08-28T00:00:00Z");
+    when(mockDatabase.listRegistries())
+        .thenThrow(new RuntimeException("Transient etcd outage"))
+        .thenReturn(Set.of("RECOVER-REG"));
+
+    assertThrows(RuntimeException.class, () -> provider.syncRegistries());
+    assertTrue(provider.getRegistries().isEmpty());
+
+    provider.syncRegistries();
+    assertEquals(Set.of("RECOVER-REG"), provider.getRegistries());
+  }
+
+  @Test
+  void testSyncRegistriesIsNoOpWhenAlreadySynced() {
+    store.put(":registries", "REG-A,REG-B");
+    store.put("r/REG-A:created_at", "2026-08-28T00:00:00Z");
+    store.put("r/REG-B:created_at", "2026-08-28T00:00:00Z");
+
+    AtomicInteger casCalls = new AtomicInteger();
+    when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+      @Override
+      public boolean updateIfMatch(String key, String expected, Map<String, String> puts,
+          Set<String> deletes) {
+        casCalls.incrementAndGet();
+        return super.updateIfMatch(key, expected, puts, deletes);
+      }
+    });
+
+    provider.syncRegistries();
+    assertEquals(0, casCalls.get());
+  }
+
+  @Test
+  void testSyncRegistriesRepairsExternalResetDespiteKnownCache() {
+    CloudModel cloudModel = new CloudModel();
+    cloudModel.operation = ModelOperation.CREATE;
+    provider.modelRegistry("CACHED-REG", null, cloudModel);
+    assertEquals(Set.of("CACHED-REG"), provider.getRegistries());
+
+    store.remove(":registries");
+    assertTrue(provider.getRegistries().isEmpty());
+
+    provider.syncRegistries();
+    assertEquals(Set.of("CACHED-REG"), provider.getRegistries());
+    assertEquals("CACHED-REG", store.get(":registries"));
+  }
+
+  private ZanzaraIotAccessProvider createLogCapturingProvider(List<Entry<Level, String>> logs) {
+    IotAccess iotAccess = new IotAccess();
+    iotAccess.options = "enable, use_password=" + TEST_PASSWORD + ", disable_logging=true";
+    ZanzaraIotAccessProvider capturingProvider = new ZanzaraIotAccessProvider(iotAccess) {
+      @Override
+      public void output(Level level, String message) {
+        logs.add(new SimpleEntry<>(level, message));
+        super.output(level, message);
+      }
+    };
+    capturingProvider.configUpdateBackoffMs = 0;
+    capturingProvider.activate();
+    return capturingProvider;
+  }
+
+  private Envelope makeTestConfigEnvelope() {
+    Envelope envelope = new Envelope();
+    envelope.deviceRegistryId = TEST_REGISTRY;
+    envelope.deviceId = TEST_DEVICE;
+    return envelope;
+  }
+
+  @Test
+  void testModifyConfigLogsReasonOnTransientLowLevelError() {
+    List<Entry<Level, String>> logs = new ArrayList<>();
+    ZanzaraIotAccessProvider capturingProvider = createLogCapturingProvider(logs);
+    try {
+      AtomicInteger attempts = new AtomicInteger();
+      when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+        @Override
+        public boolean updateIfMatch(String matchKey, String expectedValue,
+            Map<String, String> puts, Set<String> deletes) {
+          if (attempts.getAndIncrement() == 0) {
+            throw new IllegalStateException("Simulated etcd leader election");
+          }
+          return super.updateIfMatch(matchKey, expectedValue, puts, deletes);
+        }
+      });
+
+      String result = capturingProvider.modifyConfig(
+          makeTestConfigEnvelope(), prev -> "{\"version\":1}");
+
+      assertEquals("{\"version\":1}", result);
+      assertEquals(2, attempts.get());
+      List<String> warnings = logs.stream()
+          .filter(e -> e.getKey() == Level.WARNING)
+          .map(Entry::getValue)
+          .toList();
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).contains("Error modifying config for test-reg/test-dev"));
+      assertTrue(warnings.get(0).contains("remaining retries 9"));
+      assertTrue(warnings.get(0).contains("Simulated etcd leader election"));
+      assertTrue(logs.stream().noneMatch(e -> e.getKey() == Level.ERROR));
+    } finally {
+      capturingProvider.shutdown();
+    }
+  }
+
+  @Test
+  void testModifyConfigLogsReasonOnPersistentLowLevelError() {
+    List<Entry<Level, String>> logs = new ArrayList<>();
+    ZanzaraIotAccessProvider capturingProvider = createLogCapturingProvider(logs);
+    try {
+      when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+        @Override
+        public boolean updateIfMatch(String matchKey, String expectedValue,
+            Map<String, String> puts, Set<String> deletes) {
+          throw new IllegalStateException("Simulated etcd storage quota exceeded");
+        }
+      });
+
+      RuntimeException ex = assertThrows(RuntimeException.class,
+          () -> capturingProvider.modifyConfig(makeTestConfigEnvelope(), prev -> "{}"));
+
+      assertTrue(ex.getMessage().contains("Maximum config retry count exceeded"));
+      assertNotNull(ex.getCause());
+      assertNotNull(ex.getCause().getCause());
+      assertEquals("Simulated etcd storage quota exceeded", ex.getCause().getCause().getMessage());
+
+      List<String> warnings = logs.stream()
+          .filter(e -> e.getKey() == Level.WARNING)
+          .map(Entry::getValue)
+          .toList();
+      assertEquals(10, warnings.size());
+      assertTrue(warnings.stream().allMatch(
+          msg -> msg.contains("Error modifying config for test-reg/test-dev")
+              && msg.contains("Simulated etcd storage quota exceeded")));
+
+      List<String> errors = logs.stream()
+          .filter(e -> e.getKey() == Level.ERROR)
+          .map(Entry::getValue)
+          .toList();
+      assertEquals(1, errors.size());
+      assertTrue(errors.get(0).contains("Failed modifying config for test-reg/test-dev"));
+      assertTrue(errors.get(0).contains("Simulated etcd storage quota exceeded"));
+    } finally {
+      capturingProvider.shutdown();
+    }
+  }
+
+  @Test
+  void testModifyConfigLogsReasonOnCasConflictAndFetchError() {
+    List<Entry<Level, String>> logs = new ArrayList<>();
+    ZanzaraIotAccessProvider capturingProvider = createLogCapturingProvider(logs);
+    try {
+      AtomicInteger fetchAttempts = new AtomicInteger();
+      AtomicInteger casAttempts = new AtomicInteger();
+      when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+        @Override
+        public Map<String, String> entries() {
+          if (fetchAttempts.getAndIncrement() == 0) {
+            throw new IllegalStateException("Simulated etcd connection refused");
+          }
+          return super.entries();
+        }
+
+        @Override
+        public boolean updateIfMatch(String matchKey, String expectedValue,
+            Map<String, String> puts, Set<String> deletes) {
+          if (casAttempts.getAndIncrement() == 0) {
+            return false;
+          }
+          return super.updateIfMatch(matchKey, expectedValue, puts, deletes);
+        }
+      });
+
+      String result = capturingProvider.modifyConfig(
+          makeTestConfigEnvelope(), prev -> "{\"ok\":true}");
+
+      assertEquals("{\"ok\":true}", result);
+      List<String> warnings = logs.stream()
+          .filter(e -> e.getKey() == Level.WARNING)
+          .map(Entry::getValue)
+          .toList();
+      assertEquals(2, warnings.size());
+      assertTrue(warnings.get(0).contains("While handling fetchConfig test-reg/test-dev"));
+      assertTrue(warnings.get(0).contains("Simulated etcd connection refused"));
+      assertTrue(warnings.get(1).contains("Concurrent modification of config version"));
+    } finally {
+      capturingProvider.shutdown();
+    }
   }
 
 
