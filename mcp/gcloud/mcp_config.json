@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "udmi-gcloud": {
+      "url": "http://localhost:8089/mcp"
+    }
+  }
+}
