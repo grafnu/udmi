@@ -42,7 +42,7 @@ def run_discovery(
 
     tx_id = f"TXN-{uuid.uuid4().hex[:8]}"
     source_id = "butler"
-    payload = {
+    content = {
         "version": "1.5.2",
         "timestamp": now,
         "generation": now,
@@ -54,19 +54,24 @@ def run_discovery(
         },
     }
     msg = {
+        "plane": "data",
         "subType": "config",
         "subFolder": "discovery",
         "deviceRegistryId": actual_registry,
         "deviceId": device_id,
-        "projectId": connection.project or "vibrant",
         "transactionId": tx_id,
         "publishTime": now,
         "source": source_id,
         "principal": source_id,
-        "payload": payload,
+        "content": content,
     }
+    if connection.provider == "pubsub" and connection.project:
+        msg["projectId"] = connection.project
 
     topics = connection.get_discovery_topics(device_id)
-    topic_message_pairs = [(t, msg) for t in topics]
+    topic_message_pairs = [
+        (t, msg if ("/uufi/" in t and not t.startswith("/devices/")) else content)
+        for t in topics
+    ]
     connection.publish_messages(topic_message_pairs)
     return msg
