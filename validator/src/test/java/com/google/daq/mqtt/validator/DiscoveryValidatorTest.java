@@ -27,8 +27,8 @@ import com.google.daq.mqtt.validator.DiscoveryAnalyzer.ScanKey;
 import com.google.daq.mqtt.validator.Validator.MessageBundle;
 import com.google.udmi.util.MessageValidator;
 import com.google.udmi.util.SiteModel;
-import com.networknt.schema.JsonSchema;
-import com.networknt.schema.ValidationMessage;
+import com.networknt.schema.Error;
+import com.networknt.schema.Schema;
 import java.io.File;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -569,7 +569,7 @@ public class DiscoveryValidatorTest extends TestBase {
     assertNull(ipv4Scan.errors);
 
     // Schema negative check: arbitrary status value must fail oneOf pattern validation
-    JsonSchema schema = MessageValidator.getSchema(
+    Schema schema = MessageValidator.getSchema(
         new File(TestCommon.SCHEMA_SPEC, "analysis_discovery.json"));
     ObjectNode invalidRoot = (ObjectNode) rawReport.deepCopy();
     ((ObjectNode) invalidRoot.get("scans").get(0)).put("status", "PASSED_WITH_WARNINGS");
@@ -833,9 +833,9 @@ public class DiscoveryValidatorTest extends TestBase {
   private JsonNode validateAnalysisSchemaAndNoEmptyArrays(File analysisFile) throws Exception {
     JsonNode rawReport = OBJECT_MAPPER.readTree(analysisFile);
     assertNoEmptyArrays(rawReport);
-    JsonSchema schema = MessageValidator.getSchema(
+    Schema schema = MessageValidator.getSchema(
         new File(TestCommon.SCHEMA_SPEC, "analysis_discovery.json"));
-    Set<ValidationMessage> errors = schema.validate(rawReport);
+    List<Error> errors = schema.validate(rawReport);
     assertTrue("analysis_discovery.json schema violations: " + errors, errors.isEmpty());
     return rawReport;
   }
