@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import json
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 
 REQUIRED_CONFIG_KEYS = (
@@ -39,6 +39,7 @@ class AxoloctlConfig:
   default_ui: str
   uis: List[UIItemConfig]
   port_env_var: str = ""
+  setup_command: Tuple[str, ...] = ()
 
   @property
   def app_work_dir(self) -> str:
@@ -188,6 +189,14 @@ def load_config(config_path: str, udmi_root: str) -> AxoloctlConfig:
   if port_env_var and not isinstance(port_env_var, str):
     raise ValueError("'port_env_var' must be a string if provided.")
 
+  setup_command_raw = raw.get("setup_command", [])
+  if not isinstance(setup_command_raw, list) or not all(
+      isinstance(arg, str) and arg.strip() for arg in setup_command_raw
+  ):
+    raise ValueError(
+        "'setup_command' must be a list of non-empty strings if provided."
+    )
+
   return AxoloctlConfig(
       config_path=resolved_config_path,
       repo_path=repo_path,
@@ -201,4 +210,5 @@ def load_config(config_path: str, udmi_root: str) -> AxoloctlConfig:
       default_ui=default_ui,
       uis=ui_items,
       port_env_var=port_env_var.strip(),
+      setup_command=tuple(setup_command_raw),
   )

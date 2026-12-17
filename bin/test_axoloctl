@@ -24,6 +24,7 @@ echo "==========================================================================
 echo "Running Axoloctl Unit Tests..."
 echo "=========================================================================="
 
+bin/setup_web_assets gummi
 venv/bin/pytest -v mcp/axoloctl/tests/
 
 echo ""

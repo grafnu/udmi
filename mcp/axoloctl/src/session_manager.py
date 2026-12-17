@@ -442,6 +442,22 @@ exec bash --norc -i
           f"executable inside '{self.config.app_subpath}' at commit {commit_hash}."
       )
 
+    if self.config.setup_command:
+      setup_res = subprocess.run(
+          list(self.config.setup_command),
+          cwd=code_dir,
+          stdout=subprocess.PIPE,
+          stderr=subprocess.PIPE,
+          text=True,
+          check=False,
+      )
+      if setup_res.returncode != 0:
+        raise RuntimeError(
+            f"Configured setup_command {list(self.config.setup_command)} failed "
+            f"for commit {commit_hash} (exit {setup_res.returncode}): "
+            f"{setup_res.stderr or setup_res.stdout}"
+        )
+
     # Make code tree read-only, with code/var linked to the mutable shared_dir
     subprocess.run(["chmod", "-R", "a-w", code_dir], check=True)
     var_link = os.path.join(code_dir, "var")

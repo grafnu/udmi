@@ -2,6 +2,7 @@
   "repo_path": ".",
   "app_subpath": "gummi",
   "entrypoint": "bin/gummi",
+  "setup_command": ["bin/setup_web_assets", "gummi"],
   "port_env_var": "GUMMI_PORT",
   "host_port": 9290,
   "webmcp_port": 9291,

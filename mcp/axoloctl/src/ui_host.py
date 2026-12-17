@@ -3438,7 +3438,7 @@ class UIHostHandler(BaseHTTPRequestHandler):
     ):
       fname = os.path.basename(parsed_path)
       fpath = os.path.join(
-          UDMI_ROOT, "gummi", "src", "static", "vendor", "xterm", fname
+          UDMI_ROOT, "gummi", "src", "static", "ext", "xterm", fname
       )
       if os.path.exists(fpath):
         with open(fpath, "rb") as f:
